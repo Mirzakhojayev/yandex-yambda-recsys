@@ -1,0 +1,77 @@
+"""Candidate tracks for every user on one target day. Only events before `cut` are used."""
+import polars as pl
+
+from yambda_rec.data import DAY, LISTEN_THRESHOLD
+
+HOUR = 60 * 60
+
+
+def decayed(cut: int, hours: float) -> pl.Expr:
+    """Number of events, where an event's weight shrinks by 10% for every `hours` of age."""
+    age_hours = (cut - pl.col("timestamp").cast(pl.Int64)) / HOUR
+    return pl.lit(0.9).pow(age_hours / hours).sum()
+
+
+def top_per_user(scores: pl.DataFrame, k: int) -> pl.DataFrame:
+    return (
+        scores.sort(["uid", "score", "item_id"], descending=[False, True, False])
+        .group_by("uid", maintain_order=True)
+        .head(k)
+        .select("uid", "item_id")
+    )
+
+
+def popular_tracks(source, users, heard, cut, hours, k):
+    """The globally hottest tracks, minus the ones each user has already heard."""
+    top = source.group_by("item_id").agg(decayed(cut, hours).alias("score"))
+    top = top.sort(["score", "item_id"], descending=[True, False]).head(5 * k)
+    unheard = users.join(top, how="cross").join(heard, on=["uid", "item_id"], how="anti")
+    return top_per_user(unheard, k)
+
+
+def artist_tracks(full_plays, own_full_plays, artist_of, heard, cut, k):
+    """Popular unheard tracks by the artists each user plays most."""
+    hot = (
+        full_plays.filter(pl.col("timestamp") >= cut - 30 * DAY)
+        .group_by("item_id").agg(decayed(cut, 168).alias("popularity"))
+        .join(artist_of, on="item_id")
+        .sort(["artist_id", "popularity", "item_id"], descending=[False, True, False])
+        .group_by("artist_id", maintain_order=True).head(50)
+    )
+    favourite = (
+        own_full_plays.join(artist_of, on="item_id")
+        .group_by("uid", "artist_id").agg(decayed(cut, 168).alias("affinity"))
+        .sort(["uid", "affinity", "artist_id"], descending=[False, True, False])
+        .group_by("uid", maintain_order=True).head(100)
+    )
+    scores = (
+        favourite.join(hot, on="artist_id")
+        .join(heard, on=["uid", "item_id"], how="anti")
+        .with_columns((pl.col("affinity") * pl.col("popularity")).alias("score"))
+    )
+    return top_per_user(scores, k)
+
+
+def build_candidates(
+    events: pl.DataFrame, users: pl.DataFrame, artist_of: pl.DataFrame, cut: int,
+    known_k: int = 1500, popular_k: int = 200, artist_k: int = 300,
+) -> pl.DataFrame:
+    """One row per (user, candidate track): uid, item_id, known (did the user ever play it?)."""
+    events = events.filter(pl.col("timestamp") < cut)
+    listens = events.filter(pl.col("event_type") == "listen")
+    full_plays = listens.filter(pl.col("played_ratio_pct") >= LISTEN_THRESHOLD)
+    likes = events.filter(pl.col("event_type") == "like")
+    own = listens.join(users, on="uid", how="semi")
+    own_full_plays = full_plays.join(users, on="uid", how="semi")
+    heard = own.select("uid", "item_id").unique()
+
+    known = top_per_user(own.group_by("uid", "item_id").agg(decayed(cut, 72).alias("score")), known_k)
+    new = pl.concat([
+        popular_tracks(full_plays, users, heard, cut, hours=2, k=popular_k),
+        popular_tracks(likes, users, heard, cut, hours=3, k=popular_k),
+        artist_tracks(full_plays, own_full_plays, artist_of, heard, cut, k=artist_k),
+    ]).unique()
+    return pl.concat([
+        known.with_columns(pl.lit(True).alias("known")),
+        new.with_columns(pl.lit(False).alias("known")),
+    ]).sort("uid", "item_id")
