@@ -5,7 +5,7 @@ import lightgbm as lgb
 import polars as pl
 
 from yambda_rec.data import VAL_END, VAL_START, likes, listen_plus, load_events, split
-from yambda_rec.evaluate import build_targets, num_items, report
+from yambda_rec.evaluate import build_targets, num_items, report, top_100
 
 TABLES = Path(__file__).resolve().parents[1] / "data" / "processed" / "tables"
 N_DAYS = 7
@@ -29,17 +29,6 @@ def train_model(train: pl.DataFrame, signals: list[str], label: str, objective: 
     data = lgb.Dataset(to_matrix(train, signals), train[label].to_numpy(), group=group, feature_name=signals)
     params = PARAMS | {"objective": objective, "lambdarank_truncation_level": 100}
     return lgb.train(params, data, num_boost_round=300)
-
-
-def top_100(table: pl.DataFrame, scores, users) -> dict[int, list[int]]:
-    best = (
-        table.select("uid", "item_id").with_columns(pl.Series("score", scores))
-        .sort(["uid", "score", "item_id"], descending=[False, True, False])
-        .group_by("uid", maintain_order=True).head(100)
-        .group_by("uid", maintain_order=True).agg("item_id")
-    )
-    recs = dict(zip(best["uid"].to_list(), best["item_id"].to_list()))
-    return {uid: recs.get(uid, []) for uid in users}
 
 
 def main():

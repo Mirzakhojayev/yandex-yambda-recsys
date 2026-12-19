@@ -23,6 +23,18 @@ def report(name: str, recs, targets, n_items: int) -> dict:
         row.update(evaluate(recs, targets, k, n_items))
     return row
 
+def top_100(table: pl.DataFrame, scores, users) -> dict[int, list[int]]:
+    """Each user's 100 highest-scored candidates. Users with no candidates get an empty list."""
+    best = (
+        table.select("uid", "item_id").with_columns(pl.Series("score", scores))
+        .sort(["uid", "score", "item_id"], descending=[False, True, False])
+        .group_by("uid", maintain_order=True).head(100)
+        .group_by("uid", maintain_order=True).agg("item_id")
+    )
+    recs = dict(zip(best["uid"].to_list(), best["item_id"].to_list()))
+    return {uid: recs.get(uid, []) for uid in users}
+
+
 def new_tracks_only(test: pl.LazyFrame, train: pl.LazyFrame) -> pl.LazyFrame:
     seen = train.select("uid", "item_id").unique()
     return test.join(seen, on=["uid", "item_id"], how="anti")
