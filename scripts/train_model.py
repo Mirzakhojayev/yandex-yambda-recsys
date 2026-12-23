@@ -70,13 +70,13 @@ def score_validation(model, signals, val, val_plays, targets) -> list[dict]:
     users = user_vectors(model, val_plays)
     offsets = list_offsets(val)
     row_user = torch.from_numpy(np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))).to(DEVICE)
-    x = signals.matrix(val)
     items, artists = val["item_idx"].to_numpy().astype(np.int64), val["artist_idx"].to_numpy().astype(np.int64)
     scores = []
-    for i in range(0, len(x), 500_000):
+    for i in range(0, len(val), 500_000):  # in pieces: the whole day's signals don't fit in RAM at once
         part = slice(i, i + 500_000)
+        x = torch.from_numpy(signals.matrix(val[part])).to(DEVICE)
         track = model.candidate(torch.from_numpy(items[part]).to(DEVICE), torch.from_numpy(artists[part]).to(DEVICE))
-        scores.append(model.score(torch.from_numpy(x[part]).to(DEVICE), users[row_user[part]], track).cpu().numpy())
+        scores.append(model.score(x, users[row_user[part]], track).cpu().numpy())
     scores = np.concatenate(scores)
     rows = []
     for k, name in enumerate(targets):
@@ -98,7 +98,7 @@ def main():
     artists = torch.from_numpy(train["artist_idx"].to_numpy().astype(np.int64)).to(DEVICE)
     offsets = list_offsets(train)
     n_lists = len(offsets) - 1
-    print(f"{train.height:,} rows, {n_lists:,} lists, device {DEVICE}", flush=True)
+    print(f"{train.height:,} rows, {n_lists:,} lists, {len(signals.names)} signals, device {DEVICE}", flush=True)
     del train
 
     val, val_plays = load(["val"], catalog)

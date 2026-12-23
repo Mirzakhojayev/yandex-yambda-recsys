@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-NOT_SIGNALS = ["uid", "item_id", "artist_id", "day_start", "played", "liked"]
+NOT_SIGNALS = ["uid", "item_id", "artist_id", "item_idx", "artist_idx", "day_start", "played", "liked"]
 LABELS = ["played", "liked"]  # output 0 = Listen+, output 1 = Like
 PLAY_FEATURES = 3  # time since the previous play, how much was played, chosen by the user or recommended
 
@@ -95,15 +95,16 @@ class ListeningEncoder(nn.Module):
         return self(items, artists, features)[:, -1]
 
 
-def next_play_loss(encoder: ListeningEncoder, items, artists, features, mask, n_negatives: int = 4096):
-    """After each play, the vector must score the real next track above 4096 random tracks."""
+def next_play_loss(encoder: ListeningEncoder, items, artists, features, mask, n_negatives: int = 1024):
+    """After each play, the vector must score the real next track above n_negatives random tracks."""
     guess = encoder(items, artists, features)[:, :-1]
     real = mask[:, 1:] & mask[:, :-1]
     guess, nxt = guess[real], items[:, 1:][real]
     positive = (guess * encoder.track(nxt)).sum(-1, keepdim=True)
     random_items = torch.randint(1, len(encoder.artist_of_item), (n_negatives,), device=items.device)
     negative = guess @ encoder.track(random_items).T
-    negative = negative.masked_fill(random_items[None, :] == nxt[:, None], -1e9)  # a random pick can be the answer
+    # a random pick can be the answer itself; -inf also works in half precision, -1e9 would not
+    negative = negative.masked_fill(random_items[None, :] == nxt[:, None], float("-inf"))
     logits = torch.cat([positive, negative], dim=1)
     return F.cross_entropy(logits, torch.zeros(len(logits), dtype=torch.long, device=items.device))
 

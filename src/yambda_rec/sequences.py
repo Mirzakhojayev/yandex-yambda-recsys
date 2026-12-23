@@ -5,6 +5,17 @@ MAX_PLAYS = 200
 _PLAY_COLUMNS = ("item_idx", "artist_idx", "gap_hours", "played", "organic")
 
 
+def build_sequences(train: pl.LazyFrame, catalog: pl.DataFrame) -> pl.DataFrame:
+    """One row per user: uid and a list of item_idx in time order (oldest first)."""
+    return (
+        train.join(catalog.lazy().select("item_id", "item_idx"), on="item_id", how="inner")
+        .sort(["uid", "timestamp", "item_id"])
+        .group_by("uid", maintain_order=True)
+        .agg(pl.col("item_idx"))
+        .collect()
+    )
+
+
 def _with_play_features(listens: pl.DataFrame, catalog: pl.DataFrame) -> pl.DataFrame:
     """Listens sorted per user, with catalog indices and the per-play inputs of the encoder."""
     return (
