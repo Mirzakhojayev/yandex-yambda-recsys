@@ -2,19 +2,22 @@
 import time
 from pathlib import Path
 
+from yambda_rec.gentle import Breaks  # first: limits CPU threads before polars and torch load
+
 import numpy as np
 import polars as pl
 import torch
 
 from yambda_rec.data import VAL_END, VAL_START, likes, listen_plus, load_events, split
+from yambda_rec.discovery import load_encoder
 from yambda_rec.evaluate import build_targets, num_items, report, top_100
-from yambda_rec.model import (LABELS, ListeningEncoder, OurModel, Signals, list_loss, list_offsets, pad_plays,
+from yambda_rec.model import (LABELS, OurModel, Signals, list_loss, list_offsets, pad_plays,
                               padded_index)
 from yambda_rec.sequences import MAX_PLAYS
 
 ROOT = Path(__file__).resolve().parents[1]
 TABLES = ROOT / "data" / "processed" / "tables"  # recent plays and the track catalog
-FOUND = ROOT / "data" / "processed" / "tables_found"  # candidates, including the encoder's discoveries
+FOUND = ROOT / "data" / "processed" / "tables_found_v2"  # candidates, including the encoder's discoveries
 N_DAYS = 7
 EPOCHS = 6
 LISTS_PER_BATCH = 64
@@ -42,6 +45,14 @@ def to_device(arrays: dict) -> dict:
     return {k: torch.from_numpy(v).to(DEVICE) for k, v in arrays.items()}
 
 
+def signals_to_device(signals: Signals, table: pl.DataFrame, piece: int = 500_000) -> torch.Tensor:
+    """In pieces: building the whole matrix at once needs several extra GB of RAM."""
+    x = torch.empty((len(table), 2 * len(signals.names)), device=DEVICE)
+    for i in range(0, len(table), piece):
+        x[i:i + piece] = torch.from_numpy(signals.matrix(table[i:i + piece])).to(DEVICE)
+    return x
+
+
 def user_vectors(model: OurModel, plays: dict) -> torch.Tensor:
     """Taste vector for every list. The encoder is frozen, so this is done once, not every step."""
     plays = to_device(plays)
@@ -52,10 +63,7 @@ def user_vectors(model: OurModel, plays: dict) -> torch.Tensor:
 
 
 def load_model(n_signals: int) -> OurModel:
-    saved = torch.load(ROOT / "models" / "encoder.pt", weights_only=False)
-    encoder = ListeningEncoder(saved["artist_of_item"], MAX_PLAYS)
-    encoder.load_state_dict(saved["encoder"])
-    return OurModel(n_signals, encoder).to(DEVICE)
+    return OurModel(n_signals, load_encoder(ROOT / "models" / "encoder_v2.pt", DEVICE)).to(DEVICE)
 
 
 def validation_targets() -> dict:
@@ -98,7 +106,7 @@ def train_once(seed: int, x, y, items, artists, plays, offsets) -> OurModel:
     optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=LEARNING_RATE)
     steps = EPOCHS * -(-n_lists // LISTS_PER_BATCH)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, steps)  # smaller steps towards the end
-    start = time.time()
+    start, breaks = time.time(), Breaks()
     for _ in range(EPOCHS):
         total, order = 0.0, rng.permutation(n_lists)
         for b in range(0, n_lists, LISTS_PER_BATCH):
@@ -114,6 +122,7 @@ def train_once(seed: int, x, y, items, artists, plays, offsets) -> OurModel:
             optimizer.step()
             schedule.step()
             total += loss.item()
+            breaks.rest()
     print(f"run {seed}: last epoch loss {total / (steps / EPOCHS):.4f}, {time.time() - start:.0f}s", flush=True)
     return model
 
@@ -122,7 +131,7 @@ def main():
     catalog = pl.read_parquet(TABLES / "catalog.parquet")
     train, plays = load([f"train_{k:02d}" for k in range(1, N_DAYS + 1)], catalog)
     signals = Signals(train)
-    x = torch.from_numpy(signals.matrix(train)).to(DEVICE)
+    x = signals_to_device(signals, train)
     y = torch.from_numpy(train.select(LABELS).to_numpy().astype(np.float32)).to(DEVICE)
     items = torch.from_numpy(train["item_idx"].to_numpy().astype(np.int64)).to(DEVICE)
     artists = torch.from_numpy(train["artist_idx"].to_numpy().astype(np.int64)).to(DEVICE)
