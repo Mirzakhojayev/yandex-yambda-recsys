@@ -13,22 +13,23 @@ from yambda_rec.model import (LABELS, ListeningEncoder, OurModel, Signals, list_
 from yambda_rec.sequences import MAX_PLAYS
 
 ROOT = Path(__file__).resolve().parents[1]
-TABLES = ROOT / "data" / "processed" / "tables"
+TABLES = ROOT / "data" / "processed" / "tables"  # recent plays and the track catalog
+FOUND = ROOT / "data" / "processed" / "tables_found"  # candidates, including the encoder's discoveries
 N_DAYS = 7
-EPOCHS = 8
+EPOCHS = 6
 LISTS_PER_BATCH = 64
-LEARNING_RATE = 1e-3
+LEARNING_RATE = 2e-3
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def load(names: list[str], catalog: pl.DataFrame) -> tuple[pl.DataFrame, dict]:
     """Tables sorted into (day, user) lists, with track/artist indices, and each list's plays."""
-    table = pl.concat([pl.read_parquet(TABLES / f"{n}.parquet") for n in names]).sort("day_start", "uid")
+    table = pl.concat([pl.read_parquet(FOUND / f"{n}.parquet") for n in names]).sort("day_start", "uid")
     table = table.join(catalog.select("item_id", "item_idx", "artist_idx"), on="item_id", how="left") \
         .with_columns(pl.col("item_idx", "artist_idx").fill_null(0))
     plays = pl.concat([
         pl.read_parquet(TABLES / f"plays_{n}.parquet").with_columns(
-            pl.lit(pl.read_parquet(TABLES / f"{n}.parquet", columns=["day_start"])["day_start"][0]).alias("day_start"))
+            pl.lit(pl.read_parquet(FOUND / f"{n}.parquet", columns=["day_start"])["day_start"][0]).alias("day_start"))
         for n in names
     ])
     lists = table.select("day_start", "uid").unique(maintain_order=True)
@@ -106,6 +107,8 @@ def main():
     model = load_model(x.shape[1])
     train_users = user_vectors(model, train_plays)
     optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=LEARNING_RATE)
+    steps = EPOCHS * -(-n_lists // LISTS_PER_BATCH)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, steps)  # smaller steps towards the end
 
     for epoch in range(1, EPOCHS + 1):
         model.train()
@@ -123,10 +126,10 @@ def main():
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
+            schedule.step()
             total += loss.item()
-        rows = score_validation(model, signals, val, val_plays, targets)
-        summary = ", ".join(f"{r['model'].split(' / ')[1]} ndcg@10 {r['ndcg@10']:.4f}" for r in rows)
-        print(f"epoch {epoch}: loss {total / (n_lists / LISTS_PER_BATCH):.4f}, {time.time() - start:.0f}s | {summary}", flush=True)
+        print(f"epoch {epoch}: loss {total / (steps / EPOCHS):.4f}, {time.time() - start:.0f}s", flush=True)
+    rows = score_validation(model, signals, val, val_plays, targets)
 
     (ROOT / "models").mkdir(exist_ok=True)
     torch.save({"model": model.state_dict(), "signal_names": signals.names,

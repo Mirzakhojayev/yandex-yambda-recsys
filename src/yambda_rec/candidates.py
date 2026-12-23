@@ -54,9 +54,10 @@ def artist_tracks(full_plays, own_full_plays, artist_of, heard, cut, k):
 
 def build_candidates(
     events: pl.DataFrame, users: pl.DataFrame, artist_of: pl.DataFrame, cut: int,
-    known_k: int = 1500, popular_k: int = 200, artist_k: int = 300,
+    known_k: int = 1500, popular_k: int = 200, artist_k: int = 300, found: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
-    """One row per (user, candidate track): uid, item_id, known (did the user ever play it?)."""
+    """One row per (user, candidate track): uid, item_id, known (did the user ever play it?).
+    `found` = extra unheard tracks per user, e.g. from the encoder's catalog search."""
     events = events.filter(pl.col("timestamp") < cut)
     listens = events.filter(pl.col("event_type") == "listen")
     full_plays = listens.filter(pl.col("played_ratio_pct") >= LISTEN_THRESHOLD)
@@ -70,6 +71,7 @@ def build_candidates(
         popular_tracks(full_plays, users, heard, cut, hours=2, k=popular_k),
         popular_tracks(likes, users, heard, cut, hours=3, k=popular_k),
         artist_tracks(full_plays, own_full_plays, artist_of, heard, cut, k=artist_k),
+        *([] if found is None else [found.select("uid", "item_id")]),
     ]).unique()
     return pl.concat([
         known.with_columns(pl.lit(True).alias("known")),

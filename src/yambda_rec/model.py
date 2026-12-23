@@ -168,4 +168,8 @@ def list_loss(scores: torch.Tensor, hits: torch.Tensor, mask: torch.Tensor) -> t
     keep = n_hits > 0
     if not keep.any():
         return scores.sum() * 0.0
-    return (-(hits * log_share).sum(dim=1)[keep] / n_hits[keep]).mean()
+    loss = -(hits * log_share).sum(dim=1)[keep] / n_hits[keep]
+    # NDCG@10 gives a user with more hits (up to 10) more weight, so the training does too
+    rank = torch.arange(10, device=scores.device)
+    weight = ((rank < n_hits[keep, None]) / torch.log2(rank + 2.0)).sum(dim=1)
+    return (loss * weight).sum() / weight.sum()

@@ -68,7 +68,9 @@ def user_signals(own: pl.DataFrame, cut: int) -> pl.DataFrame:
     )
 
 
-def build_table(events: pl.DataFrame, artist_of: pl.DataFrame, start: int) -> pl.DataFrame:
+def build_table(
+    events: pl.DataFrame, artist_of: pl.DataFrame, start: int, found: pl.DataFrame | None = None
+) -> pl.DataFrame:
     """Candidates, signals and labels for the 24 hours that begin at `start`."""
     cut = start - GAP
     past = events.filter(pl.col("timestamp") < cut)
@@ -79,7 +81,7 @@ def build_table(events: pl.DataFrame, artist_of: pl.DataFrame, start: int) -> pl
     users = pl.concat([played, liked]).select("uid").unique().join(past, on="uid", how="semi")
     own = past.join(users, on="uid", how="semi").join(artist_of, on="item_id", how="left")
     return (
-        build_candidates(past, users, artist_of, cut)
+        build_candidates(past, users, artist_of, cut, found=found)
         .join(artist_of, on="item_id", how="left")
         .join(track_signals(own, cut), on=["uid", "item_id"], how="left")
         .join(like_signals(own), on=["uid", "item_id"], how="left")
