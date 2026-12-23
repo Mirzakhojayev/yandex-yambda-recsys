@@ -61,12 +61,18 @@ class ListeningEncoder(nn.Module):
     """Reads a user's plays in order. After every play it produces a taste vector meant to
     point at the track that comes next (only earlier plays are visible: a causal mask)."""
 
-    def __init__(self, artist_of_item: np.ndarray, max_plays: int, dim: int = 64, layers: int = 2, heads: int = 2):
+    def __init__(self, artist_of_item: np.ndarray, max_plays: int, own_vector: np.ndarray | None = None,
+                 dim: int = 64, layers: int = 2, heads: int = 2):
+        """own_vector[item_idx] says which tracks get a vector of their own. The others are too
+        rare to learn one, so they are described by their artist alone."""
         super().__init__()
-        n_items, n_artists = len(artist_of_item) - 1, int(artist_of_item.max())
+        n_artists = int(artist_of_item.max())
+        own = np.ones(len(artist_of_item), bool) if own_vector is None else own_vector.copy()
+        own[0] = False
+        self.register_buffer("item_row", torch.from_numpy(np.where(own, np.cumsum(own), 0)), persistent=False)
         self.dim = dim
         self.register_buffer("artist_of_item", torch.from_numpy(artist_of_item.astype(np.int64)))
-        self.item = nn.Embedding(n_items + 1, dim, padding_idx=0)  # index 0 = padding / unknown
+        self.item = nn.Embedding(int(own.sum()) + 1, dim, padding_idx=0)  # row 0 = padding, unknown or rare
         self.artist = nn.Embedding(n_artists + 1, dim, padding_idx=0)
         for table in (self.item, self.artist):  # start small, so early scores aren't huge
             nn.init.normal_(table.weight, std=0.02)
@@ -77,13 +83,18 @@ class ListeningEncoder(nn.Module):
                                            batch_first=True, norm_first=True)
         self.layers = nn.TransformerEncoder(layer, layers)
         self.norm = nn.LayerNorm(dim)
+        self.finish = nn.Sequential(nn.Linear(3 * dim, dim), nn.ReLU(), nn.Linear(dim, 1))
         self.register_buffer("causal", torch.triu(torch.ones(max_plays, max_plays, dtype=torch.bool), 1))
 
     def track(self, items: torch.Tensor, artists: torch.Tensor | None = None) -> torch.Tensor:
         """A track's vector: its own part plus its artist's part (rare tracks lean on the artist)."""
         if artists is None:
             artists = self.artist_of_item[items]
-        return self.item(items) + self.artist(artists)
+        return self.item(self.item_row[items]) + self.artist(artists)
+
+    def will_finish(self, taste: torch.Tensor, track: torch.Tensor) -> torch.Tensor:
+        """How likely this user is to play at least half of this track, if it comes on (a logit)."""
+        return self.finish(torch.cat([taste, track, taste * track], dim=-1)).squeeze(-1)
 
     def forward(self, items, artists, features) -> torch.Tensor:
         length = items.shape[1]
@@ -96,17 +107,24 @@ class ListeningEncoder(nn.Module):
 
 
 def next_play_loss(encoder: ListeningEncoder, items, artists, features, mask, n_negatives: int = 1024):
-    """After each play, the vector must score the real next track above n_negatives random tracks."""
+    """Two lessons after each play. (1) If the next track was really listened to, score it above
+    n_negatives random tracks. (2) For every next track, skipped or not: will the user finish it?"""
     guess = encoder(items, artists, features)[:, :-1]
     real = mask[:, 1:] & mask[:, :-1]
     guess, nxt = guess[real], items[:, 1:][real]
-    positive = (guess * encoder.track(nxt)).sum(-1, keepdim=True)
+    listened = features[:, 1:, 1][real] >= 0.5
+    track = encoder.track(nxt)
+    finish_loss = F.binary_cross_entropy_with_logits(encoder.will_finish(guess, track), listened.float())
+
+    guess, nxt, track = guess[listened], nxt[listened], track[listened]  # a skipped track is not a good answer
+    positive = (guess * track).sum(-1, keepdim=True)
     random_items = torch.randint(1, len(encoder.artist_of_item), (n_negatives,), device=items.device)
     negative = guess @ encoder.track(random_items).T
     # a random pick can be the answer itself; -inf also works in half precision, -1e9 would not
     negative = negative.masked_fill(random_items[None, :] == nxt[:, None], float("-inf"))
     logits = torch.cat([positive, negative], dim=1)
-    return F.cross_entropy(logits, torch.zeros(len(logits), dtype=torch.long, device=items.device))
+    next_loss = F.cross_entropy(logits, torch.zeros(len(logits), dtype=torch.long, device=items.device))
+    return next_loss, finish_loss
 
 
 def mlp(n_in: int, hidden: int, zero_last: bool = False) -> nn.Sequential:

@@ -19,6 +19,7 @@ N_DAYS = 7
 EPOCHS = 6
 LISTS_PER_BATCH = 64
 LEARNING_RATE = 2e-3
+SEEDS = (0, 1, 2)  # train three times and average the scores: steadier than any single run
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 
@@ -66,8 +67,8 @@ def validation_targets() -> dict:
 
 
 @torch.no_grad()
-def score_validation(model, signals, val, val_plays, targets) -> list[dict]:
-    model.eval()
+def score_validation(models, signals, val, val_plays, targets) -> list[dict]:
+    model = models[0]  # they all share the same frozen encoder
     users = user_vectors(model, val_plays)
     offsets = list_offsets(val)
     row_user = torch.from_numpy(np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))).to(DEVICE)
@@ -77,7 +78,8 @@ def score_validation(model, signals, val, val_plays, targets) -> list[dict]:
         part = slice(i, i + 500_000)
         x = torch.from_numpy(signals.matrix(val[part])).to(DEVICE)
         track = model.candidate(torch.from_numpy(items[part]).to(DEVICE), torch.from_numpy(artists[part]).to(DEVICE))
-        scores.append(model.score(x, users[row_user[part]], track).cpu().numpy())
+        user = users[row_user[part]]
+        scores.append(torch.stack([m.score(x, user, track) for m in models]).mean(0).cpu().numpy())
     scores = np.concatenate(scores)
     rows = []
     for k, name in enumerate(targets):
@@ -87,39 +89,23 @@ def score_validation(model, signals, val, val_plays, targets) -> list[dict]:
     return rows
 
 
-def main():
-    torch.manual_seed(0)
-    rng = np.random.default_rng(0)
-    catalog = pl.read_parquet(TABLES / "catalog.parquet")
-    train, train_plays = load([f"train_{k:02d}" for k in range(1, N_DAYS + 1)], catalog)
-    signals = Signals(train)
-    x = torch.from_numpy(signals.matrix(train)).to(DEVICE)
-    y = torch.from_numpy(train.select(LABELS).to_numpy().astype(np.float32)).to(DEVICE)
-    items = torch.from_numpy(train["item_idx"].to_numpy().astype(np.int64)).to(DEVICE)
-    artists = torch.from_numpy(train["artist_idx"].to_numpy().astype(np.int64)).to(DEVICE)
-    offsets = list_offsets(train)
+def train_once(seed: int, x, y, items, artists, plays, offsets) -> OurModel:
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
     n_lists = len(offsets) - 1
-    print(f"{train.height:,} rows, {n_lists:,} lists, {len(signals.names)} signals, device {DEVICE}", flush=True)
-    del train
-
-    val, val_plays = load(["val"], catalog)
-    targets = validation_targets()
     model = load_model(x.shape[1])
-    train_users = user_vectors(model, train_plays)
+    users = user_vectors(model, plays)
     optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=LEARNING_RATE)
     steps = EPOCHS * -(-n_lists // LISTS_PER_BATCH)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, steps)  # smaller steps towards the end
-
-    for epoch in range(1, EPOCHS + 1):
-        model.train()
-        start, total = time.time(), 0.0
-        order = rng.permutation(n_lists)
+    start = time.time()
+    for _ in range(EPOCHS):
+        total, order = 0.0, rng.permutation(n_lists)
         for b in range(0, n_lists, LISTS_PER_BATCH):
             lists = order[b:b + LISTS_PER_BATCH]
             index, mask = padded_index(offsets, lists)
             index, mask = torch.from_numpy(index).to(DEVICE), torch.from_numpy(mask).to(DEVICE)
-            lists = torch.from_numpy(lists).to(DEVICE)
-            user = train_users[lists][:, None, :]
+            user = users[torch.from_numpy(lists).to(DEVICE)][:, None, :]
             scores = model.score(x[index], user, model.candidate(items[index], artists[index]))
             hits = y[index]
             loss = sum(list_loss(scores[..., k], hits[..., k], mask) for k in range(len(LABELS)))
@@ -128,12 +114,36 @@ def main():
             optimizer.step()
             schedule.step()
             total += loss.item()
-        print(f"epoch {epoch}: loss {total / (steps / EPOCHS):.4f}, {time.time() - start:.0f}s", flush=True)
-    rows = score_validation(model, signals, val, val_plays, targets)
+    print(f"run {seed}: last epoch loss {total / (steps / EPOCHS):.4f}, {time.time() - start:.0f}s", flush=True)
+    return model
+
+
+def main():
+    catalog = pl.read_parquet(TABLES / "catalog.parquet")
+    train, plays = load([f"train_{k:02d}" for k in range(1, N_DAYS + 1)], catalog)
+    signals = Signals(train)
+    x = torch.from_numpy(signals.matrix(train)).to(DEVICE)
+    y = torch.from_numpy(train.select(LABELS).to_numpy().astype(np.float32)).to(DEVICE)
+    items = torch.from_numpy(train["item_idx"].to_numpy().astype(np.int64)).to(DEVICE)
+    artists = torch.from_numpy(train["artist_idx"].to_numpy().astype(np.int64)).to(DEVICE)
+    offsets = list_offsets(train)
+    print(f"{train.height:,} rows, {len(offsets) - 1:,} lists, {len(signals.names)} signals, device {DEVICE}", flush=True)
+    del train
+
+    models = []
+    for seed in SEEDS:
+        model = train_once(seed, x, y, items, artists, plays, offsets)
+        if models:
+            model.encoder = models[0].encoder  # identical and frozen: keep one copy on the GPU
+        models.append(model)
+    del x, y, items, artists
 
     (ROOT / "models").mkdir(exist_ok=True)
-    torch.save({"model": model.state_dict(), "signal_names": signals.names,
-                "mean": signals.mean, "std": signals.std}, ROOT / "models" / "our_model.pt")
+    torch.save({"runs": [{"replay": m.replay.state_dict(), "match": m.match.state_dict()} for m in models],
+                "signal_names": signals.names, "mean": signals.mean, "std": signals.std}, ROOT / "models" / "our_model.pt")
+
+    val, val_plays = load(["val"], catalog)
+    rows = score_validation(models, signals, val, val_plays, validation_targets())
     with pl.Config(tbl_cols=-1, fmt_str_lengths=60, float_precision=4, tbl_width_chars=200):
         print(pl.DataFrame(rows))
 

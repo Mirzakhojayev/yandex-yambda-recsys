@@ -9,7 +9,7 @@ from yambda_rec.sequences import MAX_PLAYS
 
 def load_encoder(path, device: str) -> ListeningEncoder:
     saved = torch.load(path, weights_only=False, map_location="cpu")
-    encoder = ListeningEncoder(saved["artist_of_item"], MAX_PLAYS)
+    encoder = ListeningEncoder(saved["artist_of_item"], MAX_PLAYS, saved["own_vector"], **saved["size"])
     encoder.load_state_dict(saved["encoder"])
     return encoder.to(device).eval()
 
@@ -26,7 +26,7 @@ def taste_vectors(encoder: ListeningEncoder, plays: pl.DataFrame) -> torch.Tenso
 @torch.no_grad()
 def track_vectors(encoder: ListeningEncoder) -> torch.Tensor:
     """One vector per catalog index."""
-    return encoder.item.weight + encoder.artist.weight[encoder.artist_of_item]
+    return encoder.track(torch.arange(len(encoder.artist_of_item), device=encoder.position.device))
 
 
 def find_tracks(
