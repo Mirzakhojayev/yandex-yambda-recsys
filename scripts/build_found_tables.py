@@ -1,9 +1,9 @@
 """Rebuild the training tables with the encoder's discoveries added to the candidates.
 
-Needs models/encoder_v2.pt, which was trained only on plays before the earliest day built here."""
+Needs the encoder, which was trained only on plays before the earliest day built here.
+Optional arguments: the names of the days to build (default: all), and --final."""
 import sys
 import time
-from pathlib import Path
 
 from yambda_rec.gentle import CPU_THREADS  # noqa: F401  first: limits CPU threads before polars and torch load
 
@@ -13,14 +13,12 @@ import torch
 
 from build_tables import COLUMNS, sample_negatives
 from yambda_rec.catalog import load_mappings
-from yambda_rec.data import DAY, GAP, VAL_END, VAL_START, load_events
+from yambda_rec.data import DAY, GAP, load_events
 from yambda_rec.discovery import find_tracks, load_encoder, taste_vectors, track_vectors
 from yambda_rec.signals import build_table
+from yambda_rec.stage import STAGE
 
-ROOT = Path(__file__).resolve().parents[1]
-TABLES = ROOT / "data" / "processed" / "tables"
-OUT = ROOT / "data" / "processed" / "tables_found_v2"
-N_DAYS = 7
+OUT = STAGE.found
 FOUND_PER_USER = 500
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -46,21 +44,21 @@ def add_taste(table: pl.DataFrame, users: pl.DataFrame, catalog: pl.DataFrame, e
 
 def main(names: list[str]):
     OUT.mkdir(parents=True, exist_ok=True)
-    catalog = pl.read_parquet(TABLES / "catalog.parquet")
+    catalog = pl.read_parquet(STAGE.tables / "catalog.parquet")
     artist_of = load_mappings()[0].group_by("item_id").agg(pl.col("artist_id").min()).collect()
-    events = load_events().filter(pl.col("timestamp") < VAL_END).select(COLUMNS).collect()
+    events = load_events().filter(pl.col("timestamp") < STAGE.start + DAY).select(COLUMNS).collect()
     first_play = events.filter(pl.col("event_type") == "listen").group_by("item_id").agg(pl.col("timestamp").min())
     first_play = catalog.join(first_play, on="item_id", how="left").sort("item_idx")["timestamp"] \
-        .cast(pl.Int64).fill_null(VAL_END).to_numpy()
+        .cast(pl.Int64).fill_null(STAGE.start + DAY).to_numpy()
 
-    encoder = load_encoder(ROOT / "models" / "encoder_v2.pt", DEVICE)
+    encoder = load_encoder(STAGE.encoder, DEVICE)
     tracks = track_vectors(encoder)
     id_of = np.concatenate([[0], catalog.sort("item_idx")["item_id"].to_numpy()])
     for name in names:
         t0 = time.time()
-        start = VAL_START if name == "val" else VAL_START - GAP - int(name[-2:]) * DAY
+        start = STAGE.days[name]
         cut = start - GAP
-        plays = pl.read_parquet(TABLES / f"plays_{name}.parquet")
+        plays = pl.read_parquet(STAGE.tables / f"plays_{name}.parquet")
         users = plays.select("uid").with_row_index("row")
         vectors = taste_vectors(encoder, plays)
 
@@ -76,11 +74,11 @@ def main(names: list[str]):
             "item_id": id_of[best.reshape(-1)].astype(np.uint32),
         })
         table = add_taste(build_table(events, artist_of, start, found), users, catalog, encoder, vectors, tracks)
-        if name != "val":
+        if name != STAGE.name:
             table = sample_negatives(table, seed=int(name[-2:]))
         table.write_parquet(OUT / f"{name}.parquet")
         print(f"{name}: {table.height:,} rows, {table['played'].sum():,} played, {time.time() - t0:.0f}s", flush=True)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:] or ["val"] + [f"train_{k:02d}" for k in range(1, N_DAYS + 1)])
+    main([a for a in sys.argv[1:] if not a.startswith("--")] or list(STAGE.days))

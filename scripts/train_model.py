@@ -1,6 +1,5 @@
-"""Train our model on the training tables and score it on the validation day."""
+"""Train our model on the training tables and save its scores for every candidate of the scored day."""
 import time
-from pathlib import Path
 
 from yambda_rec.gentle import Breaks  # first: limits CPU threads before polars and torch load
 
@@ -8,17 +7,13 @@ import numpy as np
 import polars as pl
 import torch
 
-from yambda_rec.data import VAL_END, VAL_START, likes, listen_plus, load_events, split
 from yambda_rec.discovery import load_encoder
-from yambda_rec.evaluate import build_targets, num_items, report, top_100
 from yambda_rec.model import (LABELS, OurModel, Signals, list_loss, list_offsets, pad_plays,
                               padded_index)
 from yambda_rec.sequences import MAX_PLAYS
+from yambda_rec.stage import STAGE
 
-ROOT = Path(__file__).resolve().parents[1]
-TABLES = ROOT / "data" / "processed" / "tables"  # recent plays and the track catalog
-FOUND = ROOT / "data" / "processed" / "tables_found_v2"  # candidates, including the encoder's discoveries
-N_DAYS = 7
+TABLES, FOUND = STAGE.tables, STAGE.found
 EPOCHS = 6
 LISTS_PER_BATCH = 64
 LEARNING_RATE = 2e-3
@@ -63,38 +58,26 @@ def user_vectors(model: OurModel, plays: dict) -> torch.Tensor:
 
 
 def load_model(n_signals: int) -> OurModel:
-    return OurModel(n_signals, load_encoder(ROOT / "models" / "encoder_v2.pt", DEVICE)).to(DEVICE)
-
-
-def validation_targets() -> dict:
-    out = {}
-    for name, pick in (("Listen+", listen_plus), ("Like", likes)):
-        past, day = split(pick(load_events()), VAL_START, VAL_END)
-        out[name] = (build_targets(day), num_items(past))
-    return out
+    return OurModel(n_signals, load_encoder(STAGE.encoder, DEVICE)).to(DEVICE)
 
 
 @torch.no_grad()
-def score_validation(models, signals, val, val_plays, targets) -> list[dict]:
+def score_day(models, signals, day: pl.DataFrame, day_plays: dict) -> pl.DataFrame:
+    """uid, item_id and one score per output, averaged over the runs."""
     model = models[0]  # they all share the same frozen encoder
-    users = user_vectors(model, val_plays)
-    offsets = list_offsets(val)
+    users = user_vectors(model, day_plays)
+    offsets = list_offsets(day)
     row_user = torch.from_numpy(np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))).to(DEVICE)
-    items, artists = val["item_idx"].to_numpy().astype(np.int64), val["artist_idx"].to_numpy().astype(np.int64)
+    items, artists = day["item_idx"].to_numpy().astype(np.int64), day["artist_idx"].to_numpy().astype(np.int64)
     scores = []
-    for i in range(0, len(val), 500_000):  # in pieces: the whole day's signals don't fit in RAM at once
+    for i in range(0, len(day), 500_000):  # in pieces: the whole day's signals don't fit in RAM at once
         part = slice(i, i + 500_000)
-        x = torch.from_numpy(signals.matrix(val[part])).to(DEVICE)
+        x = torch.from_numpy(signals.matrix(day[part])).to(DEVICE)
         track = model.candidate(torch.from_numpy(items[part]).to(DEVICE), torch.from_numpy(artists[part]).to(DEVICE))
         user = users[row_user[part]]
         scores.append(torch.stack([m.score(x, user, track) for m in models]).mean(0).cpu().numpy())
     scores = np.concatenate(scores)
-    rows = []
-    for k, name in enumerate(targets):
-        day_targets, n_items = targets[name]
-        recs = top_100(val, scores[:, k], day_targets)
-        rows.append(report(f"Our model / {name} / validation", recs, day_targets, n_items))
-    return rows
+    return day.select("uid", "item_id").with_columns(pl.Series(n, scores[:, k]) for k, n in enumerate(LABELS))
 
 
 def train_once(seed: int, x, y, items, artists, plays, offsets) -> OurModel:
@@ -129,7 +112,7 @@ def train_once(seed: int, x, y, items, artists, plays, offsets) -> OurModel:
 
 def main():
     catalog = pl.read_parquet(TABLES / "catalog.parquet")
-    train, plays = load([f"train_{k:02d}" for k in range(1, N_DAYS + 1)], catalog)
+    train, plays = load(list(STAGE.train_days), catalog)
     signals = Signals(train)
     x = signals_to_device(signals, train)
     y = torch.from_numpy(train.select(LABELS).to_numpy().astype(np.float32)).to(DEVICE)
@@ -147,14 +130,13 @@ def main():
         models.append(model)
     del x, y, items, artists
 
-    (ROOT / "models").mkdir(exist_ok=True)
+    STAGE.models.mkdir(parents=True, exist_ok=True)
     torch.save({"runs": [{"replay": m.replay.state_dict(), "match": m.match.state_dict()} for m in models],
-                "signal_names": signals.names, "mean": signals.mean, "std": signals.std}, ROOT / "models" / "our_model.pt")
+                "signal_names": signals.names, "mean": signals.mean, "std": signals.std}, STAGE.models / "our_model.pt")
 
-    val, val_plays = load(["val"], catalog)
-    rows = score_validation(models, signals, val, val_plays, validation_targets())
-    with pl.Config(tbl_cols=-1, fmt_str_lengths=60, float_precision=4, tbl_width_chars=200):
-        print(pl.DataFrame(rows))
+    day, day_plays = load([STAGE.name], catalog)
+    score_day(models, signals, day, day_plays).write_parquet(FOUND / "scores_ours.parquet")
+    print("scores saved; run scripts/score.py after train_lgbm.py", flush=True)
 
 
 if __name__ == "__main__":

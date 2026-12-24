@@ -5,7 +5,6 @@ whose answers the scorer is later trained on. Saves after every epoch and resume
 last save if it is started again. `--try-steps N` times N steps and saves nothing."""
 import argparse
 import time
-from pathlib import Path
 
 from yambda_rec.gentle import Breaks  # first: limits CPU threads before polars and torch load
 
@@ -13,15 +12,12 @@ import numpy as np
 import polars as pl
 import torch
 
-from yambda_rec.data import DAY, GAP, VAL_START, load_events
+from yambda_rec.data import load_events
 from yambda_rec.model import ListeningEncoder, next_play_loss, pad_plays
 from yambda_rec.sequences import MAX_PLAYS, play_windows
+from yambda_rec.stage import STAGE
 
-ROOT = Path(__file__).resolve().parents[1]
-TABLES = ROOT / "data" / "processed" / "tables"
-SAVE = ROOT / "models" / "encoder_v2.pt"
-N_DAYS = 7  # must match the number of training days used by train_model.py
-CUT = VAL_START - GAP - N_DAYS * DAY - GAP  # the cut of the earliest training day
+SAVE, CUT = STAGE.encoder, STAGE.encoder_cut
 SIZE = {"dim": 128, "layers": 2, "heads": 4}
 MIN_PLAYS = 3  # rarer tracks (half the catalog, 1.2% of plays) are described by their artist alone
 EPOCHS = 6
@@ -33,7 +29,7 @@ COLUMNS = ["uid", "item_id", "timestamp", "event_type", "played_ratio_pct", "is_
 
 def main(try_steps: int | None):
     torch.manual_seed(0)
-    catalog = pl.read_parquet(TABLES / "catalog.parquet").sort("item_idx")
+    catalog = pl.read_parquet(STAGE.tables / "catalog.parquet").sort("item_idx")
     artist_of_item = np.concatenate([[0], catalog["artist_idx"].to_numpy()]).astype(np.int64)
     events = load_events().filter(pl.col("timestamp") < CUT).select(COLUMNS).collect()
     windows = pad_plays(play_windows(events, catalog, CUT), MAX_PLAYS)
@@ -85,7 +81,7 @@ def main(try_steps: int | None):
                 return
         print(f"epoch {epoch}: next {total[0] / step:.3f}, finish {total[1] / step:.3f}, "
               f"{(time.time() - start) / 60:.0f} min", flush=True)
-        SAVE.parent.mkdir(exist_ok=True)
+        SAVE.parent.mkdir(parents=True, exist_ok=True)
         torch.save({"encoder": encoder.state_dict(), "optimizer": optimizer.state_dict(),
                     "schedule": schedule.state_dict(), "scaler": scaler.state_dict(), "epoch": epoch,
                     "artist_of_item": artist_of_item, "own_vector": own_vector, "size": SIZE, "cut": CUT}, SAVE)
@@ -94,4 +90,5 @@ def main(try_steps: int | None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--try-steps", type=int)
+    parser.add_argument("--final", action="store_true", help="prepare for the test day (read by stage.py)")
     main(parser.parse_args().try_steps)

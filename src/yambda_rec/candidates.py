@@ -44,12 +44,15 @@ def artist_tracks(full_plays, own_full_plays, artist_of, heard, cut, k):
         .sort(["uid", "affinity", "artist_id"], descending=[False, True, False])
         .group_by("uid", maintain_order=True).head(100)
     )
-    scores = (
-        favourite.join(hot, on="artist_id")
-        .join(heard, on=["uid", "item_id"], how="anti")
-        .with_columns((pl.col("affinity") * pl.col("popularity")).alias("score"))
-    )
-    return top_per_user(scores, k)
+    best = []
+    for part in range(8):  # an eighth of the users at a time: the join is tens of millions of rows
+        scores = (
+            favourite.filter(pl.col("uid") % 8 == part).join(hot, on="artist_id")
+            .join(heard.filter(pl.col("uid") % 8 == part), on=["uid", "item_id"], how="anti")
+            .with_columns((pl.col("affinity") * pl.col("popularity")).alias("score"))
+        )
+        best.append(top_per_user(scores, k))
+    return pl.concat(best)
 
 
 def build_candidates(
@@ -58,15 +61,21 @@ def build_candidates(
 ) -> pl.DataFrame:
     """One row per (user, candidate track): uid, item_id, known (did the user ever play it?).
     `found` = extra unheard tracks per user, e.g. from the encoder's catalog search."""
-    events = events.filter(pl.col("timestamp") < cut)
-    listens = events.filter(pl.col("event_type") == "listen")
-    full_plays = listens.filter(pl.col("played_ratio_pct") >= LISTEN_THRESHOLD)
-    likes = events.filter(pl.col("event_type") == "like")
-    own = listens.join(users, on="uid", how="semi")
+    listen = (pl.col("event_type") == "listen") & (pl.col("timestamp") < cut)
+    full = listen & (pl.col("played_ratio_pct") >= LISTEN_THRESHOLD)
+    like = (pl.col("event_type") == "like") & (pl.col("timestamp") < cut)
+    columns = ["uid", "item_id", "timestamp"]  # nothing else: these tables have tens of millions of rows
+    own = events.lazy().filter(listen).select(columns).join(users.lazy(), on="uid", how="semi").collect()
+    full_plays = events.lazy().filter(full).select(columns).collect()
+    likes = events.lazy().filter(like).select(columns).collect()
     own_full_plays = full_plays.join(users, on="uid", how="semi")
-    heard = own.select("uid", "item_id").unique()
-
-    known = top_per_user(own.group_by("uid", "item_id").agg(decayed(cut, 72).alias("score")), known_k)
+    scores = pl.concat([  # an eighth of the users at a time, to keep RAM use low
+        own.filter(pl.col("uid") % 8 == part).group_by("uid", "item_id").agg(decayed(cut, 72).alias("score"))
+        for part in range(8)
+    ])
+    heard = scores.select("uid", "item_id")
+    known = top_per_user(scores, known_k)
+    del own, scores
     new = pl.concat([
         popular_tracks(full_plays, users, heard, cut, hours=2, k=popular_k),
         popular_tracks(likes, users, heard, cut, hours=3, k=popular_k),

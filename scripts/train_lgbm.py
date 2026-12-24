@@ -1,19 +1,19 @@
-"""LightGBM on the training tables: the score our own model has to beat."""
-from pathlib import Path
+"""LightGBM on the same tables as our model: the bar to beat, and a quarter of the blend."""
+from yambda_rec.gentle import CPU_THREADS  # first: limits CPU threads before polars loads
 
 import lightgbm as lgb
+import numpy as np
 import polars as pl
 
-from yambda_rec.data import VAL_END, VAL_START, likes, listen_plus, load_events, split
-from yambda_rec.evaluate import build_targets, num_items, report, top_100
+from yambda_rec.stage import STAGE
 
-TABLES = Path(__file__).resolve().parents[1] / "data" / "processed" / "tables"
-N_DAYS = 7
 NOT_SIGNALS = ["uid", "item_id", "artist_id", "day_start", "played", "liked"]
+OBJECTIVES = {"played": "binary", "liked": "lambdarank"}
 PARAMS = {
-    "learning_rate": 0.05, "num_leaves": 63, "min_data_in_leaf": 200,
-    "feature_fraction": 0.8, "bagging_fraction": 0.8, "bagging_freq": 1, "seed": 0, "verbosity": -1,
+    "learning_rate": 0.05, "num_leaves": 63, "min_data_in_leaf": 200, "feature_fraction": 0.8,
+    "bagging_fraction": 0.8, "bagging_freq": 1, "seed": 0, "verbosity": -1, "num_threads": int(CPU_THREADS),
 }
+PIECE = 1_000_000
 
 
 def to_matrix(table: pl.DataFrame, signals: list[str]):
@@ -32,23 +32,25 @@ def train_model(train: pl.DataFrame, signals: list[str], label: str, objective: 
 
 
 def main():
-    train = pl.concat([pl.read_parquet(TABLES / f"train_{k:02d}.parquet") for k in range(1, N_DAYS + 1)])
-    val = pl.read_parquet(TABLES / "val.parquet")
+    train = pl.concat([pl.read_parquet(STAGE.found / f"{name}.parquet") for name in STAGE.train_days])
     signals = [c for c in train.columns if c not in NOT_SIGNALS]
-    x_val = to_matrix(val, signals)
+    models = {label: train_model(train, signals, label, objective) for label, objective in OBJECTIVES.items()}
+    del train
+    STAGE.models.mkdir(parents=True, exist_ok=True)
+    for label, model in models.items():
+        model.save_model(STAGE.models / f"lgbm_{label}.txt")
+    print("trained", flush=True)
 
-    rows = []
-    for name, label, pick, objective in (
-        ("Listen+", "played", listen_plus, "binary"),
-        ("Like", "liked", likes, "lambdarank"),
-    ):
-        model = train_model(train, signals, label, objective)
-        past, day = split(pick(load_events()), VAL_START, VAL_END)
-        targets = build_targets(day)
-        recs = top_100(val, model.predict(x_val), targets)
-        rows.append(report(f"LightGBM / {name} / validation", recs, targets, num_items(past)))
-    with pl.Config(tbl_cols=-1, fmt_str_lengths=60, float_precision=4, tbl_width_chars=200):
-        print(pl.DataFrame(rows))
+    day = pl.scan_parquet(STAGE.found / f"{STAGE.name}.parquet")
+    keys = day.select("uid", "item_id").collect()
+    scores = {label: [] for label in models}
+    for i in range(0, len(keys), PIECE):  # in pieces, to keep RAM use low
+        x = to_matrix(day.slice(i, PIECE).select(signals).collect(), signals)
+        for label, model in models.items():
+            scores[label].append(model.predict(x, raw_score=True).astype(np.float32))
+    keys.with_columns(pl.Series(label, np.concatenate(s)) for label, s in scores.items()) \
+        .write_parquet(STAGE.found / "scores_lgbm.parquet")
+    print("scores saved", flush=True)
 
 
 if __name__ == "__main__":
