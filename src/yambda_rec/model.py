@@ -81,7 +81,7 @@ class ListeningEncoder(nn.Module):
         self.position = nn.Parameter(torch.zeros(max_plays, dim))
         layer = nn.TransformerEncoderLayer(dim, heads, dim_feedforward=2 * dim, dropout=0.1,
                                            batch_first=True, norm_first=True)
-        self.layers = nn.TransformerEncoder(layer, layers)
+        self.layers = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(dim)
         self.finish = nn.Sequential(nn.Linear(3 * dim, dim), nn.ReLU(), nn.Linear(dim, 1))
         self.register_buffer("causal", torch.triu(torch.ones(max_plays, max_plays, dtype=torch.bool), 1))

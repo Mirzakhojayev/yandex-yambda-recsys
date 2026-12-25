@@ -12,6 +12,7 @@ dependencies = [
     "scipy>=1.11",
     "huggingface_hub>=0.20",
     "lightgbm>=4.0",
+    "safetensors>=0.4",
     "torch>=2.9",  # GPU build: pip install torch --index-url https://download.pytorch.org/whl/cu128
 ]
 

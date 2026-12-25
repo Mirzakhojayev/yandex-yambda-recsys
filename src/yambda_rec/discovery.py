@@ -45,3 +45,22 @@ def find_tracks(
         scores[torch.from_numpy(rows[lo:hi] - a).to(users.device), items[lo:hi]] = -torch.inf
         best.append(scores.topk(k, dim=1).indices.cpu())
     return torch.cat(best).numpy()
+
+
+@torch.no_grad()
+def add_taste(table: pl.DataFrame, users: pl.DataFrame, catalog: pl.DataFrame, encoder, vectors, tracks) -> pl.DataFrame:
+    """Two signals for every candidate, known or new: how well the track matches the user's taste,
+    and how likely the user is to play at least half of it."""
+    ids = table.select("uid", "item_id").join(users, on="uid", how="left", maintain_order="left") \
+        .join(catalog.select("item_id", "item_idx"), on="item_id", how="left", maintain_order="left")
+    row, item = (ids[c].fill_null(0).to_numpy().astype(np.int64) for c in ("row", "item_idx"))
+    taste, finish = [], []
+    for i in range(0, len(table), 250_000):
+        user, track = vectors[row[i:i + 250_000]], tracks[item[i:i + 250_000]]
+        taste.append((user * track).sum(1).cpu().numpy())
+        finish.append(encoder.will_finish(user, track).sigmoid().cpu().numpy())
+    unknown = ids["row"].is_null() | ids["item_idx"].is_null()
+    return table.with_columns(
+        pl.Series("taste", np.concatenate(taste), dtype=pl.Float32),
+        pl.Series("finish_chance", np.concatenate(finish), dtype=pl.Float32),
+    ).with_columns(pl.when(unknown).then(None).otherwise(pl.col("taste", "finish_chance")).name.keep())

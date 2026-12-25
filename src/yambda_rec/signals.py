@@ -68,6 +68,23 @@ def user_signals(own: pl.DataFrame, cut: int) -> pl.DataFrame:
     )
 
 
+def candidates_with_signals(
+    past: pl.DataFrame, users: pl.DataFrame, artist_of: pl.DataFrame, cut: int, found: pl.DataFrame | None = None
+) -> pl.DataFrame:
+    """Every candidate track of these users with its signals. `past` holds only events before `cut`."""
+    own = past.join(users, on="uid", how="semi").join(artist_of, on="item_id", how="left")
+    return (
+        build_candidates(past, users, artist_of, cut, found=found)
+        .join(artist_of, on="item_id", how="left")
+        .join(track_signals(own, cut), on=["uid", "item_id"], how="left")
+        .join(like_signals(own), on=["uid", "item_id"], how="left")
+        .join(artist_signals(own, cut), on=["uid", "artist_id"], how="left")
+        .join(global_signals(past, cut), on="item_id", how="left")
+        .join(user_signals(own, cut), on="uid", how="left")
+        .with_columns(pl.col("liked_now").fill_null(0).cast(pl.Int8), pl.col(pl.Float64).cast(pl.Float32))
+    )
+
+
 def build_table(
     events: pl.DataFrame, artist_of: pl.DataFrame, start: int, found: pl.DataFrame | None = None
 ) -> pl.DataFrame:
@@ -79,17 +96,9 @@ def build_table(
     liked = day.filter(IS_LIKE).select("uid", "item_id").unique()
 
     users = pl.concat([played, liked]).select("uid").unique().join(past, on="uid", how="semi")
-    own = past.join(users, on="uid", how="semi").join(artist_of, on="item_id", how="left")
     return (
-        build_candidates(past, users, artist_of, cut, found=found)
-        .join(artist_of, on="item_id", how="left")
-        .join(track_signals(own, cut), on=["uid", "item_id"], how="left")
-        .join(like_signals(own), on=["uid", "item_id"], how="left")
-        .join(artist_signals(own, cut), on=["uid", "artist_id"], how="left")
-        .join(global_signals(past, cut), on="item_id", how="left")
-        .join(user_signals(own, cut), on="uid", how="left")
+        candidates_with_signals(past, users, artist_of, cut, found)
         .join(played.with_columns(pl.lit(1).alias("played")), on=["uid", "item_id"], how="left")
         .join(liked.with_columns(pl.lit(1).alias("liked")), on=["uid", "item_id"], how="left")
-        .with_columns(pl.col("played", "liked", "liked_now").fill_null(0).cast(pl.Int8))
-        .with_columns(pl.col(pl.Float64).cast(pl.Float32), pl.lit(start).alias("day_start"))
+        .with_columns(pl.col("played", "liked").fill_null(0).cast(pl.Int8), pl.lit(start).alias("day_start"))
     )
