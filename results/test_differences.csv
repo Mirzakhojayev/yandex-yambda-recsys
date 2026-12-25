@@ -1,0 +1,25 @@
+target,tracks,models,k,difference,low,high
+Listen+,all,Our model minus LightGBM,10,-0.00453,-0.00852,-0.00064
+Listen+,all,Our model minus LightGBM,100,-0.00221,-0.00494,0.00037
+Listen+,all,Our model + LightGBM minus LightGBM,10,0.00425,0.00156,0.00701
+Listen+,all,Our model + LightGBM minus LightGBM,100,0.00422,0.00216,0.00607
+Listen+,all,Our model + LightGBM minus Our model,10,0.00878,0.00677,0.01099
+Listen+,all,Our model + LightGBM minus Our model,100,0.00643,0.00532,0.00762
+Listen+,new only,Our model minus LightGBM,10,0.00739,0.00479,0.00980
+Listen+,new only,Our model minus LightGBM,100,0.00710,0.00546,0.00872
+Listen+,new only,Our model + LightGBM minus LightGBM,10,0.00813,0.00601,0.01024
+Listen+,new only,Our model + LightGBM minus LightGBM,100,0.00788,0.00659,0.00914
+Listen+,new only,Our model + LightGBM minus Our model,10,0.00074,-0.00030,0.00183
+Listen+,new only,Our model + LightGBM minus Our model,100,0.00078,0.00009,0.00143
+Like,all,Our model minus LightGBM,10,-0.00271,-0.00742,0.00185
+Like,all,Our model minus LightGBM,100,0.00377,-0.00087,0.00821
+Like,all,Our model + LightGBM minus LightGBM,10,0.00316,-0.00095,0.00690
+Like,all,Our model + LightGBM minus LightGBM,100,0.00736,0.00368,0.01086
+Like,all,Our model + LightGBM minus Our model,10,0.00587,0.00361,0.00825
+Like,all,Our model + LightGBM minus Our model,100,0.00359,0.00171,0.00569
+Like,new only,Our model minus LightGBM,10,-0.00317,-0.00772,0.00151
+Like,new only,Our model minus LightGBM,100,0.00375,-0.00073,0.00837
+Like,new only,Our model + LightGBM minus LightGBM,10,0.00280,-0.00116,0.00678
+Like,new only,Our model + LightGBM minus LightGBM,100,0.00712,0.00349,0.01076
+Like,new only,Our model + LightGBM minus Our model,10,0.00597,0.00368,0.00823
+Like,new only,Our model + LightGBM minus Our model,100,0.00338,0.00143,0.00539
